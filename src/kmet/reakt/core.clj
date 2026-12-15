@@ -4,7 +4,7 @@
    clojure.lang.Atoms as first-class inputs. Generic by design: no terminal,
    rendering, or component concepts (the TUI render-cache layer that rides
    on it lives in kmet.hikap.component/track!; kmet.tui.core drains flush! on
-   every render-loop wake and installs set-enqueue-hook! so a dirty reaction
+   every render-loop wake and registers an enqueue hook so a dirty reaction
    wakes the parked loop instead of waiting for its idle heartbeat).
 
    There is no custom atom type: Babashka seals IWatchable/IReset/IRef away
@@ -220,26 +220,32 @@
 
 (defonce ^:private flushing? (atom false))
 
-(defonce ^:private enqueue-hook (atom nil))
+(defonce ^:private enqueue-hooks (atom {}))
 
-(defn set-enqueue-hook!
-  "Install F as the batch-queue wake hook: called (on the mutating thread)
+(defn register-enqueue-hook!
+  "Install F as OWNER's batch-queue wake hook: called (on the mutating thread)
    when a reaction is newly ENQUEUED, so an event-driven host can wake its
    frame loop and drain the batch — without it, a derived ref's re-run waits
-   for the host's own flush cadence. nil restores the no-op default. Runs
-   inside a dep watch: a failure is logged and swallowed, never thrown into
-   the write that dirtied the dep (the kmet.hikap.component/set-frame-hook! policy).
-   Process-global and host-owned: the TUI installs and clears its own hook
-   (kmet.tui.core), so other consumers must not replace it."
-  [f]
-  (reset! enqueue-hook f)
+   for the host's own flush cadence. OWNER is any stable token identifying
+   the host; replaces OWNER's previous hook. Call unregister-enqueue-hook!
+   with the same OWNER on stop. Runs inside a dep watch: a failure is logged
+   and swallowed, never thrown into the write that dirtied the dep (the
+   kmet.hikap.component/register-frame-hook! policy)."
+  [owner f]
+  (swap! enqueue-hooks assoc owner f)
+  nil)
+
+(defn unregister-enqueue-hook!
+  "Remove OWNER's batch-queue wake hook. A no-op when OWNER has none."
+  [owner]
+  (swap! enqueue-hooks dissoc owner)
   nil)
 
 (defn- notify-enqueued!
-  "Run the enqueue hook, isolated: it fires on the MUTATOR's thread, inside
-   a watch, and must not disturb the write that dirtied a dep."
+  "Run every registered enqueue hook, isolated: hooks fire on the MUTATOR's
+   thread, inside a watch, and must not disturb the write that dirtied a dep."
   []
-  (when-some [f @enqueue-hook]
+  (doseq [f (vals @enqueue-hooks)]
     (try
       (f)
       (catch Throwable e

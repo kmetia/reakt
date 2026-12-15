@@ -247,7 +247,7 @@
         wakes (atom 0)
         d (r/derive [a] identity)]
     @d
-    (r/set-enqueue-hook! #(swap! wakes inc))
+    (r/register-enqueue-hook! ::test-hook #(swap! wakes inc))
     (try
       (swap! a inc)
       (is (= 1 @wakes) "a newly queued reaction wakes the host once")
@@ -257,7 +257,27 @@
       (swap! a inc)
       (is (= 2 @wakes) "settled again, the next invalidation wakes")
       (finally
-        (r/set-enqueue-hook! nil)
+        (r/unregister-enqueue-hook! ::test-hook)
+        (r/dispose! d)))))
+
+(deftest test-enqueue-hooks-are-owner-scoped
+  (let [a (atom 1)
+        one (atom 0)
+        two (atom 0)
+        d (r/derive [a] identity)]
+    @d
+    (try
+      (r/register-enqueue-hook! ::one #(swap! one inc))
+      (r/register-enqueue-hook! ::two #(swap! two inc))
+      (swap! a inc)
+      (is (= [1 1] [@one @two]) "both hosts wake on a newly queued reaction")
+      (r/unregister-enqueue-hook! ::one)
+      (r/flush!)
+      (swap! a inc)
+      (is (= [1 2] [@one @two]) "the remaining host still wakes")
+      (finally
+        (r/unregister-enqueue-hook! ::one)
+        (r/unregister-enqueue-hook! ::two)
         (r/dispose! d)))))
 
 (deftest test-enqueue-hook-failure-is-isolated
@@ -266,12 +286,12 @@
   (let [a (atom 1)
         d (r/derive [a] identity)]
     @d
-    (r/set-enqueue-hook! (fn [] (throw (ex-info "hook boom" {}))))
+    (r/register-enqueue-hook! ::test-hook (fn [] (throw (ex-info "hook boom" {}))))
     (try
       (swap! a inc)
       (is (= 2 @a) "the mutating write survives a throwing hook")
       (finally
-        (r/set-enqueue-hook! nil)
+        (r/unregister-enqueue-hook! ::test-hook)
         (r/dispose! d)))))
 
 (deftest test-dep-written-mid-run-still-invalidates
