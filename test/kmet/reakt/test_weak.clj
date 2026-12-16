@@ -7,6 +7,7 @@
    integrations (Stages B/C)."
   (:require [clojure.string :as str]
             [clojure.test :as t :refer [deftest is testing]]
+            [kmet.reakt.core :as r]
             [kmet.reakt.weak :as weak]
             [kmet.reakt.test-utils :as tu]))
 
@@ -186,3 +187,31 @@
           "the overwritten dead entry's on-dead ran once")
       (is (identical? s2 (weak/subject k)))
       (is (= {:n 2} (weak/payload k))))))
+
+(deftest flush-sweeps-even-when-queue-empty
+  (let [k (fresh-key)
+        dead (atom [])
+        s (Object.)]
+    (weak/register! k s {:n 1} (fn [kk p] (swap! dead conj [kk p])))
+    (r/discard-queued!)
+    (collect! k)
+    (r/flush!)
+    (is (= [[k {:n 1}]] @dead)
+        "the empty-queue flush still swept the collected subscription")))
+
+(deftest on-dead-errors-go-through-error-hook
+  (let [k (fresh-key)
+        reports (atom [])]
+    (weak/register! k (Object.) {:n 1}
+                    (fn [_ _] (throw (ex-info "boom" {:n 1}))))
+    (r/register-error-hook! ::weak-hook #(swap! reports conj %))
+    (try
+      (collect! k)
+      (weak/sweep!)
+      (is (= 1 (count @reports)))
+      (let [{:keys [label error]} (first @reports)]
+        (is (str/includes? label "kmet.reakt.weak on-dead"))
+        (is (= "boom" (ex-message error)))
+        (is (= {:n 1} (ex-data error))))
+      (finally
+        (r/unregister-error-hook! ::weak-hook)))))

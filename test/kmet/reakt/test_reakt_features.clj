@@ -251,3 +251,54 @@
       (is (= [:first :second] @order))
       (is (str/includes? err "on-dispose error")))
     (is (nil? @rx))))
+
+(deftest test-reaction-macro-rewrites-deref-forms
+  (testing "@atom and (deref atom) in a reaction body are tracked"
+    (let [a (atom 7)
+          rx (r/reaction (+ 1 @a))]
+      (is (= 8 @rx))
+      (swap! a inc)
+      (r/flush!)
+      (is (= 9 @rx))
+      (r/dispose! rx)))
+  (testing "quoted deref forms stay data"
+    (let [rx (r/reaction (quote (deref a)))]
+      (is (= '(deref a) @rx))
+      (r/dispose! rx))))
+
+(deftest test-error-hook-replaces-stderr-and-isolates-hooks
+  (testing "registered hook receives label + throwable instead of stderr"
+    (let [a (atom 1)
+          rx (r/make-reaction (fn [] (r/tracked-deref a)))
+          reports (atom [])]
+      @rx
+      (r/add-on-dispose! rx (fn [_]
+                              (throw (ex-info "boom" {:where :dispose}))))
+      (r/register-error-hook! ::error-hook #(swap! reports conj %))
+      (try
+        (let [[_ err] (test-utils/captured-err #(r/dispose! rx))]
+          (is (empty? err))
+          (is (= 1 (count @reports)))
+          (let [{:keys [label error]} (first @reports)]
+            (is (str/includes? label "kmet.reakt.core on-dispose"))
+            (is (= "boom" (ex-message error)))
+            (is (= {:where :dispose} (ex-data error)))))
+        (finally
+          (r/unregister-error-hook! ::error-hook)))))
+  (testing "a throwing hook does not stop its sibling"
+    (let [a (atom 1)
+          rx (r/make-reaction (fn [] (r/tracked-deref a)))
+          seen (atom [])]
+      @rx
+      (r/add-on-dispose! rx (fn [_] (throw (ex-info "boom" {}))))
+      (r/register-error-hook! ::bad-hook
+                              (fn [_] (throw (ex-info "hook boom" {}))))
+      (r/register-error-hook! ::good-hook
+                              #(swap! seen conj (:label %)))
+      (try
+        (let [[_ err] (test-utils/captured-err #(r/dispose! rx))]
+          (is (= 1 (count @seen)))
+          (is (str/includes? err "error hook")))
+        (finally
+          (r/unregister-error-hook! ::bad-hook)
+          (r/unregister-error-hook! ::good-hook))))))

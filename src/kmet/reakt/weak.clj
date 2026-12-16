@@ -16,6 +16,7 @@
    This is the one namespace allowed to touch `java.lang.ref` (the
    platform-dependency exception, like the terminal backends); both hosts
    support `WeakReference`/`ReferenceQueue` natively."
+  (:require [kmet.reakt.report :as report])
   (:import [java.lang.ref ReferenceQueue WeakReference]))
 
 (defonce ^:private registry
@@ -53,8 +54,7 @@
     (try
       ((:on-dead entry) k (:payload entry))
       (catch Throwable t
-        (binding [*out* *err*]
-          (println "kmet.reakt.weak on-dead error:" (ex-message t)))))))
+        (report/report! "kmet.reakt.weak on-dead" t)))))
 
 (defn- register-entry
   "The registry map with KEY registered or refreshed for SUBJECT. Throws on

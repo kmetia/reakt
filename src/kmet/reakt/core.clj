@@ -63,7 +63,8 @@
    write back through the source (=-gated, nested lenses composing), and a
    disposed lens refuses writes instead of writing back from the dead."
   (:refer-clojure :exclude [derive])
-  (:require [kmet.reakt.weak :as weak]))
+  (:require [kmet.reakt.report :as report]
+            [kmet.reakt.weak :as weak]))
 
 ;; ═══════════════════════════════════════════════════════════════════════════
 ;; Context
@@ -103,11 +104,25 @@
   (some? *reaction-frame*))
 
 (defn- report-error!
-  "Log a handled error from a watch/callback edge without disturbing the
+  "Report a handled error from a watch/callback edge without disturbing the
    writer or sibling callbacks."
   [label e]
-  (binding [*out* *err*]
-    (println (str "kmet.reakt.core " label " error:") (ex-message e))))
+  (report/report! (str "kmet.reakt.core " label) e))
+
+(defn register-error-hook!
+  "Install F as OWNER's handled-error hook, replacing OWNER's previous hook.
+   F receives {:label LABEL :error THROWABLE} for handled failures in watches,
+   enqueue hooks, auto-run callbacks, disposers and weak on-dead fns. It runs
+   on the reporting thread, isolated from sibling hooks; with no hooks
+   installed errors fall back to *err*. Call unregister-error-hook! with OWNER
+   on stop."
+  [owner f]
+  (report/register-error-hook! owner f))
+
+(defn unregister-error-hook!
+  "Remove OWNER's handled-error hook. A no-op when OWNER has none."
+  [owner]
+  (report/unregister-error-hook! owner))
 
 ;; ═══════════════════════════════════════════════════════════════════════════
 ;; Universal watching — plain atoms take the core path, library refs the
@@ -378,10 +393,11 @@
    Reentrant calls are no-ops; the outer drain wins. An empty queue
    short-circuits before the CAS: non-reactive derefs settle the queue on
    every read (reaction deref-fn), and the empty case is the common one —
-   the swap machinery must not be its price. After a drain, a weak
-   subscription sweep runs (kmet.reakt.weak) so headless
-   consumers that never start a TUI still reclaim collected subscribers.
-   Serialized with other reader/drainer entry points through engine-lock."
+   the swap machinery must not be its price. A weak subscription sweep
+   runs on every flush! call (one `.poll` when nothing died), so headless
+   consumers that never start a TUI still reclaim collected subscribers even
+   when the queue was empty. Serialized with other reader/drainer entry points
+   through engine-lock."
   []
   (locking engine-lock
     (when (and (pos? (count @queue))
@@ -414,11 +430,11 @@
                                 {:rounds round})))
               (recur (inc round)))))
         (finally
-          (reset! flushing? false)))
-      ;; Outside the flushing? guard (on-dead only unwatches, so no re-entry);
-      ;; keep the historical nil return.
-      (weak/sweep!)
-      nil)))
+          (reset! flushing? false))))
+    ;; Outside the flushing? guard (on-dead only unwatches, so no re-entry);
+    ;; sweep even when the queue was empty; keep the historical nil return.
+    (weak/sweep!)
+    nil))
 
 ;; ═══════════════════════════════════════════════════════════════════════════
 ;; Reaction
@@ -887,18 +903,46 @@
   [deps f]
   (make-reaction (fn [] (apply f (mapv tracked-deref deps)))))
 
+(defn- deref-form?
+  [form]
+  (and (seq? form)
+       (symbol? (first form))
+       (or (= 'clojure.core/deref (first form))
+           (= 'deref (first form)))
+       (= 2 (count form))))
+
+(defn- rewrite-derefs
+  "Replace every @atom / (deref atom) form with kmet.reakt.core/tracked-deref
+   so a reaction body records its reads; quoted forms are left as data."
+  [form]
+  (cond
+    (or (symbol? form) (not (coll? form))) form
+    (and (seq? form) (= 'quote (first form))) form
+    (deref-form? form)
+    (list 'kmet.reakt.core/tracked-deref (rewrite-derefs (second form)))
+    (seq? form) (apply list (map rewrite-derefs form))
+    (vector? form) (mapv rewrite-derefs form)
+    (map? form) (into (empty form)
+                      (map (fn [[k v]] [(rewrite-derefs k) (rewrite-derefs v)]))
+                      form)
+    (set? form) (into (empty form) (map rewrite-derefs) form)
+    :else form))
+
 (defmacro reaction
-  "Form-1 reactive body: (reaction body...) ≡ (make-reaction (fn [] body...)).
-   Deps are discovered at deref time — read atoms via tracked-deref (or
-   deref other reactions/cursors) inside."
+  "Form-1 reactive body: (reaction body...) ≡
+   (make-reaction (fn [] body...)). @atom and (deref atom) forms in BODY are
+   rewritten to tracked-deref so dependencies are discovered without writing
+   tracked-deref explicitly; quoted forms are left alone."
   [& body]
-  `(make-reaction (fn [] ~@body)))
+  `(make-reaction (fn [] ~@(map rewrite-derefs body))))
 
 (defn cursor
   "A derived view over SOURCE at PATH: (get-in @source path) with the source
    read captured, so reactions reading the cursor track the source. PATH is
    a seq, or varargs keys. Implemented as an auto-running reaction (the
-   Reagent ≥0.10 model)."
+   Reagent ≥0.10 model). Create one ONCE per owner and dispose it when the
+   owner goes away — a bare cursor built inside a re-running body leaks a
+   reaction per pass (like any reaction)."
   ([source path]
    ;; Accept a seq/vector or a bare key (Reagent-style (cur src k1 k2)):
    ;; normalize so get-in always gets a sequential path.
