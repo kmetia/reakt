@@ -1,9 +1,7 @@
 (ns kmet.reakt.test-reakt
-  "Pure engine tests for kmet.reakt.core — no TUI, no components: dependency
+  "Pure engine tests for kmet.reakt.core — no host layer: dependency
    discovery across branches, =-gated watch notification, cursors, manual
-   tracks, disposal semantics, and the changed? gate. (The engine's
-   integration with component render bodies is covered in
-   kmet.tui.test-reakt-integration / test-compute / test-track.)"
+   tracks, disposal semantics, and the changed? gate."
   (:require [clojure.test :as t :refer [deftest is testing]]
             [kmet.reakt.core :as r]
             [kmet.reakt.weak :as weak]
@@ -240,7 +238,7 @@
       (is (= 1 @runs) "discard never ran the reaction body"))))
 
 (deftest test-enqueue-hook-fires-per-new-invalidation
-  ;; an event-driven host (kmet.tui.core) wakes its parked loop from this:
+  ;; an event-driven host wakes its parked loop from this:
   ;; a derived ref dirtied with no frame requested yet must not wait for a
   ;; polling cadence to re-derive
   (let [a (atom 1)
@@ -334,8 +332,6 @@
       (r/dispose! parent)
       (r/dispose! child))))
 
-;; ─── weak dep watches ──────────────────────────
-
 (deftype TriggerEq [f]
   Object
   (equals [_ other]
@@ -387,6 +383,8 @@
             "the mid-run write settles inline without queue churn")
         (finally
           (r/dispose! rx))))))
+
+;; ─── weak dep watches ──────────────────────────
 
 (deftest test-registration-lifecycle-and-dep-unwatch
   (testing "a reaction is registered at construction: its dep watch resolves

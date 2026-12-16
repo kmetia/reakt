@@ -89,9 +89,8 @@
    opportunistically first (one `.poll` on an empty queue).
 
    Throws when KEY is already held by a DIFFERENT live subject: two
-   components sharing a cache atom (track!) or two reactions sharing a
-   registry key would silently steal each other's watches, and loud beats
-   corrupt."
+   owners sharing a cache atom or two reactions sharing a registry key would
+   silently steal each other's watches, and loud beats corrupt."
   [key subject payload on-dead]
   (sweep!)
   (let [[old _] (swap-vals! registry register-entry key subject payload on-dead)
@@ -149,8 +148,8 @@
 (defn live-count
   "Entries whose subject is still alive (tests and guards). With PRED,
    only live entries whose payload satisfies it — consumers share this
-   registry, so each derives its own kind's count from the payload it
-   owns (track! components vs reactions). O(entries)."
+   registry, so each derives its own kind's count from the payload it owns
+   (e.g. render-cache entries vs reactions). O(entries)."
   ([] (live-count (constantly true)))
   ([pred]
    (count (filter (fn [[_ entry]]

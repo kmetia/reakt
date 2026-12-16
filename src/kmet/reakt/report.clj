@@ -3,14 +3,15 @@
 
    Hooks receive {:label LABEL :error THROWABLE} on the reporting thread and
    run isolated from each other. With no hooks installed, errors print to
-   *err* with the exception message and non-empty ex-data.")
+   *err* with the exception class, message, and non-empty ex-data.")
 
 (defonce ^:private error-hooks (atom {}))
 
 (defn- format-error
   [label e]
   (let [d (ex-data e)]
-    (str label " error: " (ex-message e)
+    (str label " error: " (str (class e)) ": "
+         (or (ex-message e) (pr-str e))
          (when (seq d)
            (str " " (pr-str d))))))
 

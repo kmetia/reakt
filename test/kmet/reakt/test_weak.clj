@@ -158,7 +158,7 @@
 
 (deftest live-count-filters-by-payload
   (testing "consumers sharing the registry derive their own kind's count from
-            the payload (track! components vs reactions)"
+            the payload (render-cache entries vs reactions)"
     (let [ka (fresh-key)
           kb (fresh-key)]
       (weak/register! ka (Object.) {:t/kind :a} noop-on-dead)

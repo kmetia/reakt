@@ -2,17 +2,16 @@
   "Standalone reactive engine: a Babashka port of reagent.ratom's semantics
    — auto-dependency-discovering reactions, cursors, batching — with plain
    clojure.lang.Atoms as first-class inputs. Generic by design: no terminal,
-   rendering, or component concepts (the TUI render-cache layer that rides
-   on it lives in kmet.hikap.component/track!; kmet.tui.core drains flush! on
-   every render-loop wake and registers an enqueue hook so a dirty reaction
-   wakes the parked loop instead of waiting for its idle heartbeat).
+   rendering, or component concepts; a host layer may bind *tracking-scope*
+   and *on-tracked-read* for render-body caching, drain flush! on its wake
+   cadence, and register an enqueue hook so a dirty reaction wakes the host.
 
    There is no custom atom type: Babashka seals IWatchable/IReset/IRef away
    from pure-source implementations, so a drop-in RAtom cannot exist.
    Dependency capture rides the deref funnel instead — tracked-deref, which
    records into BOTH capture frames: the render-body tracking scope
-   (*tracking-scope*, bound by track-render) and any running reaction
-   (*reaction-frame*). Reactions and cursors are reify'd IDeref refs carrying
+   (*tracking-scope*, bound by a tracking-scope binder) and any running
+   reaction (*reaction-frame*). Reactions and cursors are reify'd IDeref refs carrying
    their own watcher registries; they record themselves into an enclosing
    reaction from their own deref, and are watched/disposed through
    watch-ref/unwatch-ref (core add-watch cannot take them — they are not
@@ -23,15 +22,14 @@
    handler captures the registry key only, never the reaction), so an
    unreachable reaction is collected and the next sweep unsubscribes its dep
    watches. Owned liveness is the flip side — a reaction
-   nothing derefs could never be invalidated usefully — so holders that are
-   themselves weak (kmet.hikap.component/track-render's per-width cache) pin the
-   reactions they validate.
+   nothing derefs could never be invalidated usefully — so weak holders that
+   cache validated reactions pin them.
 
    Coverage contract: tracked reads are explicit tracked-deref calls and
-   nested reaction/cursor derefs (automatic); component render bodies get
-   the same via track!'s lexical rewrite. A bare @plain-atom inside a
-   hand-written body is untracked — correct under the batched fallback,
-   just not narrow.
+   nested reaction/cursor derefs (automatic); bodies lexically rewritten with
+   rewrite-derefs (such as reaction or a host render macro) get the same. A
+   bare @plain-atom inside a hand-written body is untracked — correct under
+   the batched fallback, just not narrow.
 
    Scheduling: a reaction whose deps change (by =) is marked dirty and
    ENQUEUED; flush! drains the queue and runs each dirty reaction exactly
@@ -52,7 +50,7 @@
    (battle-tested references, ~/src/cvstree/). Adopted from them: sticky
    caught errors (a failed body's exception is rethrown by derefs without
    re-execution; force-run! retries; the next dep change clears it), callback
-   scheduling (:auto-run? fn → ComponentFn's invalidate hook), manual-track
+   callback scheduling (:auto-run? fn), manual-track
    value caching, last-watcher auto-dispose for manual reactions, and force-run!
    flushing the queue first. One deliberate deviation from current Reagent:
    plain reactions re-run QUEUED at the loop's flush, not synchronously in the
@@ -76,24 +74,22 @@
 ;; ═══════════════════════════════════════════════════════════════════════════
 
 (def ^:dynamic *tracking-scope*
-  "During a tracking scope, [ATOMS RX]: the two capture buckets track-render
-   builds its cache from, each an atom of a map — ATOMS is {ref value} for
-   plain IRefs, RX is {ref value} for library refs. tracked-deref files
-   each read into the bucket ref-kind selects. Bound by
-   kmet.hikap.component/track-render around render bodies; nil outside one."
+  "During a tracking scope, [ATOMS RX]: the two capture buckets a cache
+   layer builds its cache from, each an atom of a map — ATOMS is {ref value}
+   for plain IRefs, RX is {ref value} for library refs. tracked-deref files
+   each read into the bucket ref-kind selects. Bound by the host's
+   tracking-scope binder around body execution; nil outside one."
   nil)
 
 (def ^:dynamic *on-tracked-read*
   "Called with each trackable REF and its kind (:plain or :rx) just before
-   tracked-deref derefs it inside a tracking scope. The one caller
-   (kmet.hikap.component/track-render) installs a :plain ref's watch there,
-   so a write landing between the read and the body's end cannot be lost; a
-   :rx watch stays a post-body job, because a reaction's own derive fires its
-   watchers and would invalidate the pass that just read it. Nil outside a
-   tracking scope. A var of its own, not a third slot in *tracking-scope*:
-   that shape is read by two binders (reakt's test, the reakt bench) and two
-   docstrings, and none of them has anything to say about watch
-   installation."
+   tracked-deref derefs it inside a tracking scope. A tracking-scope binder
+   typically installs a :plain ref's watch there, so a write landing between
+   the read and the body's end cannot be lost; a :rx watch stays a post-body
+   job, because a reaction's own derive fires its watchers and would
+   invalidate the pass that just read it. Nil outside a tracking scope. A
+   var of its own, not a third slot in *tracking-scope*: that shape stays
+   [ATOMS RX] for binders that destructure it."
   nil)
 
 (def ^:dynamic *reaction-frame*
@@ -156,7 +152,7 @@
    reactions, cursors; watched through RXRef), or nil (volatiles and delays
    can't take watches and are never tracked). The kind selects the
    *tracking-scope* bucket the read lands in, so one classification here
-   serves every capture frame — track-render consumes the buckets as-is.
+   serves every capture frame — tracking-scope consumers use the buckets as-is.
 
    IRef stays first on both hosts: the common value is a plain atom, which
    short-circuits on one class check, while RXRef-first pays the class
@@ -184,8 +180,8 @@
    body still fails the post-run staleness check (run-sync!) and forces a
    re-run. The value is what that check compares against REF's current value:
    a dep written between this read and the watch registration would otherwise
-   be lost — add-watch never replays, and nothing was watching yet (kmet
-   mutates app state from futures, timers and agent events)."
+   be lost — add-watch never replays, and nothing was watching yet (callers
+   mutate app state from futures, timers and agent events)."
   [ref value]
   (when-some [{:keys [pending self]} *reaction-frame*]
     (when-not (identical? self ref)
@@ -209,8 +205,8 @@
    refs (plain atoms/vars and library reactions/cursors, see ref-kind) are
    registered as dependencies; volatiles and delays can't take watches and
    are skipped (read but never registered, here or in a running reaction).
-   This is the entry point for reactive reads outside component render
-   bodies (which route through the track! rewrite).
+   This is the entry point for reactive reads outside reaction bodies and
+   for macro-rewritten @ / (deref x) forms (see rewrite-derefs).
 
    Classified once per call and shared by both capture frames, and
    *on-tracked-read* (when bound alongside a tracking scope) runs BEFORE the
@@ -286,8 +282,7 @@
    for the host's own flush cadence. OWNER is any stable token identifying
    the host; replaces OWNER's previous hook. Call unregister-enqueue-hook!
    with the same OWNER on stop. Runs inside a dep watch: a failure is logged
-   and swallowed, never thrown into the write that dirtied the dep (the
-   kmet.hikap.component/register-frame-hook! policy)."
+   and swallowed, never thrown into the write that dirtied the dep."
   [owner f]
   (swap! enqueue-hooks assoc owner f)
   nil)
@@ -375,8 +370,8 @@
 (defn live-reaction-count
   "Live reactions in the weak registry (tests and guards): reactions whose
    subject is still reachable. Dead-but-unswept entries are excluded.
-   track! components share the registry with a different payload shape and
-   are counted by kmet.hikap.component/live-watch-count instead."
+   Other consumers can share the registry with different payload shapes and
+   count their entries with weak/live-count."
   []
   (weak/live-count (fn [payload] (contains? payload :rx-watch-key))))
 
@@ -399,15 +394,16 @@
    settle within one flush). Throws when the queue does not settle within
    max-rounds passes (cyclic reactions). A throwing reaction surfaces its
    error AFTER the batch finished draining — the rest of the batch still
-   runs, so no reaction is left dirty but dequeued. Reactions dirtied by
-   batch entries running later stay queued and settle at the next flush.
-   Reentrant calls are no-ops; the outer drain wins. An empty queue
-   short-circuits before the CAS: non-reactive derefs settle the queue on
-   every read (reaction deref-fn), and the empty case is the common one —
-   the swap machinery must not be its price. A weak subscription sweep
+   runs, so no reaction is left dirty but dequeued. Additional reaction
+   errors in the same batch are reported through the error hooks/fallback.
+   Reactions dirtied by batch entries running later stay queued and settle
+   at the next flush. Reentrant calls are no-ops; the outer drain wins. An
+   empty queue short-circuits before the CAS: non-reactive derefs settle the
+   queue on every read (reaction deref-fn), and the empty case is the common
+   one — the swap machinery must not be its price. A weak subscription sweep
    runs on every flush! call (one `.poll` when nothing died), so headless
-   consumers that never start a TUI still reclaim collected subscribers even
-   when the queue was empty. Serialized with other reader/drainer entry points
+   consumers that never drain from a host loop still reclaim collected
+   subscribers even when the queue was empty. Serialized with other reader/drainer entry points
    through engine-lock."
   []
   (locking engine-lock
@@ -431,7 +427,8 @@
                       (when-not (#{:idle :failed} state)
                         (-force-run r)))
                     (catch Throwable e
-                      (when-not @error
+                      (if @error
+                        (report-error! "reaction run" e)
                         (vreset! error e)))))
                 (when-some [e @error]
                   (throw e)))
@@ -522,6 +519,16 @@
     (dep-changed? dep (second entry))
     true))
 
+(defn- mark-run-failed!
+  "Transition a :busy reaction cell to :failed with E, preserving queue
+   membership and leaving a disposed cell untouched."
+  [cell e]
+  (swap! cell
+         (fn [m]
+           (if (= :disposed (:state m))
+             m
+             (assoc m :state :failed :caught e)))))
+
 (defn make-reaction
   "Wrap F in a reaction: running it captures every tracked deref as a
    dependency; when a dependency changes by =, F is marked dirty and brought
@@ -536,10 +543,9 @@
                first read runs it and later reads return the cached value
                until a change is flushed, and it disposes itself when its
                last watcher is removed
-       ifn   — callback scheduling (reagent.impl.component's shape): the fn
-               receives the reaction instead of any queueing — the ComponentFn
-               hook, where the callback invalidates the component and requests
-               a frame
+       ifn   — callback scheduling: the fn receives the reaction instead of
+               any queueing — a host callback can invalidate a component/cache
+               and request a frame
      :rerun-without-deps? (default false) — when a run collects NO tracked
        dependencies beyond :implicit-deps, leave the reaction :unrun so the
        next deref re-runs it (batched-mode fallback). This keeps bodies that
@@ -550,7 +556,7 @@
        read their reactive inputs through tracked-deref/cursors/slices
        (coverage contract).
      :implicit-deps — collection of refs to ignore in the emptiness check
-       (the framework's own seeded reads, e.g. ComponentFn's props/ctree)
+       (a framework's own seeded reads, e.g. its component props/tree)
      :on-dispose — fn receiving the reaction when it is disposed; installed
        like add-on-dispose! (which may add more)"
   ([f] (make-reaction f nil))
@@ -674,59 +680,68 @@
                                     ;; flag stays as is: flush! cleared it before
                                     ;; this run, and a mid-run enqueue keeps it true,
                                     ;; so the trailing enqueue! does not append twice.
-                                    (let [added (when-not (= :disposed (:state @cell))
-                                                  (let [existing (or (:watching (weak/payload rx-key))
-                                                                     (:watching @cell))]
-                                                    (update-watching!
-                                                     (extend-watching existing (mapv first @pending)))))
-                                          read-stale? (some #(pending-changed? @pending %) added)
-                                          [_ new] (swap-vals!
-                                                   cell
-                                                   (fn [m]
-                                                     (cond
-                                                       (= :disposed (:state m)) m
-                                                       ;; Keep :dirty from a mid-run write, and requeue a stale
-                                                       ;; failure unless a write already queued it.
-                                                       (or (= :dirty (:state m)) read-stale?)
-                                                       (assoc m :state :dirty :caught nil)
-                                                       :else (assoc m :state :failed :caught e))))]
-                                      (when (= :dirty (:state new))
-                                        (enqueue! @self)))
+                                    (try
+                                      (let [added (when-not (= :disposed (:state @cell))
+                                                    (let [existing (or (:watching (weak/payload rx-key))
+                                                                       (:watching @cell))]
+                                                      (update-watching!
+                                                       (extend-watching existing (mapv first @pending)))))
+                                            read-stale? (some #(pending-changed? @pending %) added)
+                                            [_ new] (swap-vals!
+                                                     cell
+                                                     (fn [m]
+                                                       (cond
+                                                         (= :disposed (:state m)) m
+                                                         ;; Keep :dirty from a mid-run write, and requeue a stale
+                                                         ;; failure unless a write already queued it.
+                                                         (or (= :dirty (:state m)) read-stale?)
+                                                         (assoc m :state :dirty :caught nil)
+                                                         :else (assoc m :state :failed :caught e))))]
+                                        (when (= :dirty (:state new))
+                                          (enqueue! @self)))
+                                      (catch Throwable wiring-e
+                                        ;; Wiring failed while handling the body error: keep the body error as
+                                        ;; the reaction's sticky failure, report the wiring failure, and rethrow.
+                                        (mark-run-failed! cell e)
+                                        (report-error! "run wiring" wiring-e)))
                                     (throw e)))
                          collected @pending]
                      ;; Disposed while the body ran: keep it dead — no watch
                      ;; re-registration, no value write, nothing observable.
                      (if (= :disposed (:state @cell))
                        nil
-                       (let [added (update-watching! (mapv first collected))
-                             read-stale? (some #(pending-changed? collected %) added)
-                             ;; Precompute read-based staleness outside the swap fn; the fn stays
-                             ;; side-effect free and folds in a concurrent :dirty write.
-                             [_ new] (swap-vals!
-                                      cell
-                                      (fn [m]
-                                        ;; :queued? is queue membership only; a flush cleared it before
-                                        ;; this run, so a mid-run enqueue stays true.
-                                        (assoc m :value result :caught nil
-                                               :state (cond
-                                                        ;; A dep written while the body ran, or
-                                                        ;; while the check above ran, left :dirty.
-                                                        (= :dirty (:state m)) :dirty
-                                                        ;; A dep written between its read in the
-                                                        ;; body and the watch registration just
-                                                        ;; above: add-watch never replays, so
-                                                        ;; nothing else catches it — re-read and
-                                                        ;; compare against the value as read.
-                                                        read-stale? :dirty
-                                                        ;; Batched fallback: nothing tracked was
-                                                        ;; read beyond the framework's own seeded
-                                                        ;; deps, so this cached value could never
-                                                        ;; be invalidated — re-run on next deref
-                                                        ;; instead of caching stale output.
-                                                        (and rerun-without-deps?
-                                                             (empty? (remove exempt?
-                                                                             (map first collected)))) :unrun
-                                                        :else :idle))))]
+                       (let [next (try
+                                    (let [added (update-watching! (mapv first collected))
+                                          read-stale? (some #(pending-changed? collected %) added)
+                                          [_ new] (swap-vals!
+                                                   cell
+                                                   (fn [m]
+                                                    ;; :queued? is queue membership only; a flush cleared it before
+                                                    ;; this run, so a mid-run enqueue stays true.
+                                                     (assoc m :value result :caught nil
+                                                            :state (cond
+                                                                    ;; A dep written while the body ran, or
+                                                                    ;; while the check above ran, left :dirty.
+                                                                     (= :dirty (:state m)) :dirty
+                                                                    ;; A dep written between its read in the
+                                                                    ;; body and the watch registration just
+                                                                    ;; above: add-watch never replays, so
+                                                                    ;; nothing else catches it — re-read and
+                                                                    ;; compare against the value as read.
+                                                                     read-stale? :dirty
+                                                                    ;; Batched fallback: nothing tracked was
+                                                                    ;; read beyond the framework's own seeded
+                                                                    ;; deps, so this cached value could never
+                                                                    ;; be invalidated — re-run on next deref
+                                                                    ;; instead of caching stale output.
+                                                                     (and rerun-without-deps?
+                                                                          (empty? (remove exempt?
+                                                                                          (map first collected)))) :unrun
+                                                                     :else :idle))))]
+                                      new)
+                                    (catch Throwable wiring-e
+                                      (mark-run-failed! cell wiring-e)
+                                      (throw wiring-e)))]
                          (when (changed? result value)
                            ;; Watcher isolation: a throwing watcher must not abort its siblings nor
                            ;; propagate into whatever thread triggered the change.
@@ -735,7 +750,7 @@
                                (fl key @self value result)
                                (catch Throwable e
                                  (report-error! "watcher" e)))))
-                         (if (= :dirty (:state new))
+                         (if (= :dirty (:state next))
                            (recur (inc guard))
                            result)))))))))
          deref-fn
@@ -872,9 +887,8 @@
 (defn invalidate!
   "Force R to re-run its body even though no dependency changed (normal
    caching hands back the value while every dep is unchanged). For inputs
-   that shape output without being tracked deps — ComponentFn calls this when
-   the render-pass width changes, because width is a dynamic var, not an
-   atom. Queue-scheduled reactions are enqueued as :dirty; callback-scheduled
+   that shape output without being tracked deps — e.g. a caller invokes this
+   when a dynamic render width changes, since width is not an atom. Queue-scheduled reactions are enqueued as :dirty; callback-scheduled
    ones call their :auto-run? callback once when not already dirty. Either
    way the next deref (or flush! for queued reactions) brings R current.
    Disposed refs are ignored."
@@ -1062,17 +1076,19 @@
          cur (reify
                IWritableCursor
                (-cursor-set [_ v]
-                 (when-not (disposed-lens? rx)
-                   (if (changed? @rx v)
-                     (write-through! source path v)
-                     v)))
-               (-cursor-apply [_ f args]
-                 (when-not (disposed-lens? rx)
-                   (let [current @rx
-                         v (apply f current args)]
-                     (if (changed? current v)
+                 (locking engine-lock
+                   (when-not (disposed-lens? rx)
+                     (if (changed? @rx v)
                        (write-through! source path v)
                        v))))
+               (-cursor-apply [_ f args]
+                 (locking engine-lock
+                   (when-not (disposed-lens? rx)
+                     (let [current @rx
+                           v (apply f current args)]
+                       (if (changed? current v)
+                         (write-through! source path v)
+                         v)))))
                RXRef
                (-add-watch [_ key f]
                  (-add-watch rx key

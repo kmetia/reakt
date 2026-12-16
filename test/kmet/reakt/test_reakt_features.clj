@@ -388,3 +388,157 @@
       (finally
         (r/unregister-enqueue-hook! ::single-wake)
         (r/dispose! rx)))))
+
+(deftest test-wiring-failure-marks-reaction-failed
+  (let [a (atom 1)
+        rx (r/make-reaction (fn [] (r/tracked-deref a)))]
+    (try
+      (with-redefs [r/watch-ref (fn [& _] (throw (ex-info "watch boom" {})))]
+        (is (thrown-with-msg? Exception #"watch boom" @rx)))
+      (is (= :failed (:state (r/reaction-state rx))))
+      (is (thrown-with-msg? Exception #"watch boom" @rx)
+          "sticky failure, not a :busy deref returning a stale value")
+      (r/force-run! rx)
+      (is (= 1 @rx))
+      (is (= :idle (:state (r/reaction-state rx))))
+      (finally
+        (r/dispose! rx)))))
+
+(deftest test-catch-wiring-failure-keeps-body-error
+  (let [a (atom 1)
+        reports (atom [])
+        rx (r/make-reaction (fn []
+                              (r/tracked-deref a)
+                              (throw (ex-info "body boom" {}))))]
+    (try
+      (r/register-error-hook! ::wiring-hook #(swap! reports conj %))
+      (with-redefs [r/watch-ref (fn [& _] (throw (ex-info "watch boom" {})))]
+        (is (thrown-with-msg? Exception #"body boom" @rx)))
+      (is (= :failed (:state (r/reaction-state rx))))
+      (is (= 1 (count @reports)))
+      (is (str/includes? (:label (first @reports)) "run wiring"))
+      (is (= "watch boom" (ex-message (:error (first @reports)))))
+      (finally
+        (r/unregister-error-hook! ::wiring-hook)
+        (r/dispose! rx)))))
+
+(deftest ^:slow test-cursor-write-is-serialized-with-dispose
+  (let [src (atom {:n 1})
+        cur (r/writable-cursor src [:n])
+        entered (promise)
+        release (promise)
+        disposed (promise)]
+    (try
+      (is (= 1 @cur))
+      (add-watch src :block
+                 (fn [_ _ _ _]
+                   (deliver entered true)
+                   @release))
+      (let [write (future (r/cursor-reset! cur 2))
+            _ (deref entered 1000 false)
+            _ (future
+                (r/dispose! cur)
+                (deliver disposed true))]
+        (is (= :timeout (deref disposed 50 :timeout))
+            "dispose waits for the in-flight write under engine-lock")
+        (deliver release true)
+        (is (= 2 (deref write 1000 nil)))
+        (is (= true (deref disposed 1000 false)))
+        (is (= {:n 2} @src))
+        (is (nil? @cur)))
+      (finally
+        (deliver release true)
+        (r/dispose! cur)
+        (remove-watch src :block)))))
+
+(deftest test-failure-and-disposal-are-not-value-notifications
+  (testing "disposed dependency leaves dependents cached until force-run!"
+    (let [a (atom 1)
+          rx (r/make-reaction (fn [] (r/tracked-deref a)))
+          dep (r/derive [rx] identity)]
+      (try
+        (is (= 1 @dep))
+        (r/dispose! rx)
+        (reset! a 2)
+        (r/flush!)
+        (is (= 1 (:value (r/reaction-state dep))))
+        (r/force-run! dep)
+        (is (nil? @dep))
+        (finally
+          (r/dispose! dep)
+          (r/dispose! rx)))))
+  (testing "a failed dependency does not auto-recover its parent"
+    (let [a (atom 0)
+          fail? (atom true)
+          child (r/make-reaction
+                 (fn []
+                   (let [v (r/tracked-deref a)]
+                     (when @fail?
+                       (throw (ex-info "child" {})))
+                     v)))
+          parent (r/make-reaction (fn [] (r/tracked-deref child)))]
+      (try
+        (is (thrown-with-msg? Exception #"child" @parent))
+        (is (= :failed (:state (r/reaction-state parent))))
+        (is (empty? (:watching (r/reaction-state parent))))
+        (reset! fail? false)
+        (reset! a 1)
+        (r/flush!)
+        (is (= 1 @child))
+        (is (= :failed (:state (r/reaction-state parent))))
+        (r/force-run! parent)
+        (is (= 1 @parent))
+        (is (= :idle (:state (r/reaction-state parent))))
+        (finally
+          (r/dispose! parent)
+          (r/dispose! child))))))
+
+(deftest test-flush-reports-additional-reaction-errors
+  (let [a (atom 0)
+        b (atom 0)
+        fail? (atom false)
+        r1 (r/make-reaction
+            (fn []
+              (let [v (r/tracked-deref a)]
+                (when @fail? (throw (ex-info "boom-1" {})))
+                v)))
+        r2 (r/make-reaction
+            (fn []
+              (let [v (r/tracked-deref b)]
+                (when @fail? (throw (ex-info "boom-2" {})))
+                v)))
+        reports (atom [])]
+    (try
+      (is (= 0 @r1))
+      (is (= 0 @r2))
+      (reset! fail? true)
+      (reset! a 1)
+      (reset! b 1)
+      (r/register-error-hook! ::flush-hook #(swap! reports conj %))
+      (is (thrown-with-msg? Exception #"boom-1" (r/flush!)))
+      (is (= 1 (count @reports)))
+      (is (str/includes? (:label (first @reports)) "reaction run"))
+      (is (= "boom-2" (ex-message (:error (first @reports)))))
+      (finally
+        (r/unregister-error-hook! ::flush-hook)
+        (r/dispose! r1)
+        (r/dispose! r2)))))
+
+(deftest test-default-error-report-includes-class-and-data
+  (let [a (atom 1)
+        rx (r/make-reaction (fn [] (r/tracked-deref a)))
+        thrown (atom nil)]
+    @rx
+    (r/watch-ref rx :w
+                 (fn [& _]
+                   (let [e (ex-info "boom" {:where :watch})]
+                     (reset! thrown e)
+                     (throw e))))
+    (try
+      (let [[_ err] (test-utils/captured-err
+                     #(do (swap! a inc) (r/flush!)))]
+        (is (str/includes? err "boom"))
+        (is (str/includes? err (str (class @thrown))))
+        (is (str/includes? err "{:where :watch}")))
+      (finally
+        (r/dispose! rx)))))
