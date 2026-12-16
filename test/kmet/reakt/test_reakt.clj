@@ -336,6 +336,58 @@
 
 ;; ─── weak dep watches ──────────────────────────
 
+(deftype TriggerEq [f]
+  Object
+  (equals [_ other]
+    (boolean (and (instance? TriggerEq other)
+                  (do (f) true))))
+  (hashCode [_] 0))
+
+(deftest test-repeated-dep-reads-keep-the-first-captured-value
+  (testing "a dep write between two reads in one run is not masked by the
+            last read: the first-read value fails the post-run check and
+            forces a rerun"
+    (let [a (atom 0)
+          runs (atom 0)
+          rx (r/make-reaction
+              (fn []
+                (swap! runs inc)
+                (let [v1 (r/tracked-deref a)]
+                  (when (zero? v1)
+                    (reset! a 1))
+                  [v1 (r/tracked-deref a)])))]
+      (try
+        (is (= [1 1] @rx) "the reaction converges on the current value")
+        (is (= 2 @runs))
+        (is (= [1 1] @rx) "the settled result is cached")
+        (is (= 2 @runs))
+        (finally
+          (r/dispose! rx))))))
+
+(deftest test-concurrent-invalidation-is-not-lost-by-the-post-run-state-write
+  (testing "a dep write landing while the post-run staleness check runs keeps
+            the reaction dirty instead of being overwritten with :idle"
+    (let [a (atom nil)
+          trigger-a (TriggerEq. (fn [] (reset! a 2)))
+          trigger-b (TriggerEq. (fn [] (reset! a 2)))
+          runs (atom 0)
+          rx (r/make-reaction
+              (fn []
+                (swap! runs inc)
+                (let [v (r/tracked-deref a)]
+                  (when (identical? v trigger-a)
+                    (reset! a trigger-b))
+                  v)))]
+      (try
+        (reset! a trigger-a)
+        (is (= 2 @rx) "the mid-check write is not lost; the reaction reruns")
+        (is (= 2 @runs))
+        (is (= :idle (:state (r/reaction-state rx))))
+        (is (zero? (r/queued-count))
+            "the mid-run write settles inline without queue churn")
+        (finally
+          (r/dispose! rx))))))
+
 (deftest test-registration-lifecycle-and-dep-unwatch
   (testing "a reaction is registered at construction: its dep watch resolves
             it through the weak registry, and dispose unregisters + unwatches"

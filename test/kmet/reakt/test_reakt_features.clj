@@ -302,3 +302,89 @@
         (finally
           (r/unregister-error-hook! ::bad-hook)
           (r/unregister-error-hook! ::good-hook))))))
+
+(deftest test-failed-queued-run-requeues-after-mid-run-write
+  (let [a (atom 2)
+        fail? (atom false)
+        rx (r/make-reaction
+            (fn []
+              (let [v (r/tracked-deref a)]
+                (when (zero? v)
+                  (reset! a 1))
+                (when @fail?
+                  (throw (ex-info "boom" {})))
+                v)))]
+    (try
+      (is (= 2 @rx))
+      (reset! fail? true)
+      (reset! a 0)
+      (is (pos? (r/queued-count)))
+      (is (thrown? Exception (r/flush!)))
+      (is (= :dirty (:state (r/reaction-state rx))))
+      (is (pos? (r/queued-count)) "the stale failure is re-enqueued")
+      (reset! fail? false)
+      (r/flush!)
+      (is (= :idle (:state (r/reaction-state rx))))
+      (is (= 1 (:value (r/reaction-state rx)))
+          "flush alone brings the recovered reaction current")
+      (finally
+        (r/dispose! rx)))))
+
+(deftest test-on-tracked-read-requires-a-tracking-scope
+  (let [a (atom 1)
+        calls (atom 0)]
+    (binding [r/*on-tracked-read* (fn [_ _] (swap! calls inc))]
+      (is (= 1 (r/tracked-deref a))))
+    (is (zero? @calls) "the hook only runs inside a tracking scope")
+    (binding [r/*tracking-scope* [(atom {}) (atom {})]
+              r/*on-tracked-read* (fn [_ _] (swap! calls inc))]
+      (is (= 1 (r/tracked-deref a))))
+    (is (= 1 @calls))))
+
+(deftest test-writable-cursor-watcher-receives-the-cursor
+  (let [src (atom {:n 1})
+        cur (r/writable-cursor src [:n])
+        seen (atom nil)]
+    (try
+      @cur
+      (r/watch-ref cur :w (fn [_ ref _ _] (reset! seen ref)))
+      (is (= 2 (r/cursor-reset! cur 2)))
+      (r/flush!)
+      (is (identical? cur @seen))
+      (finally
+        (r/dispose! cur)))))
+
+(deftest test-make-reaction-on-dispose-option
+  (let [calls (atom [])
+        rx (r/make-reaction (fn [] 1)
+                            {:on-dispose #(swap! calls conj %)})]
+    @rx
+    (r/dispose! rx)
+    (is (= [rx] @calls))))
+
+(deftest test-stale-failure-enqueues-once
+  (let [a (atom 0)
+        fail? (atom false)
+        wakes (atom 0)
+        rx (r/make-reaction
+            (fn []
+              (let [v (r/tracked-deref a)]
+                (when @fail?
+                  (reset! a 1))
+                (when @fail?
+                  (throw (ex-info "boom" {})))
+                v)))]
+    (try
+      (is (= 0 @rx))
+      (r/register-enqueue-hook! ::single-wake #(swap! wakes inc))
+      (reset! fail? true)
+      (is (thrown? Exception (r/force-run! rx)))
+      (is (= 1 (r/queued-count)) "one queue entry for the stale failure")
+      (is (= 1 @wakes) "the already-queued reaction does not wake twice")
+      (reset! fail? false)
+      (r/flush!)
+      (is (= :idle (:state (r/reaction-state rx))))
+      (is (= 1 (:value (r/reaction-state rx))))
+      (finally
+        (r/unregister-enqueue-hook! ::single-wake)
+        (r/dispose! rx)))))
