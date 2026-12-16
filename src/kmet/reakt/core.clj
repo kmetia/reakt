@@ -928,9 +928,11 @@
            (= 'deref (first form)))
        (= 2 (count form))))
 
-(defn- rewrite-derefs
-  "Replace every @atom / (deref atom) form with kmet.reakt.core/tracked-deref
-   so a reaction body records its reads; quoted forms are left as data."
+(defn rewrite-derefs
+  "Macro helper: replace every @atom / (deref atom) form in FORM with
+   kmet.reakt.core/tracked-deref so a macro body records its reads; quoted
+   forms are left as data. Used by reaction and consumer macros that need the
+   same lexical rewrite."
   [form]
   (cond
     (or (symbol? form) (not (coll? form))) form
