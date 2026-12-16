@@ -40,6 +40,14 @@
    flush, then inline-run when dirty) — the queued path exists purely for
    dep-change re-runs between frames.
 
+   Thread model: dependency writes may arrive on any thread (dep watches
+   enqueue and wake hooks run on the mutator's thread). Reader/drainer entry
+   points — deref, flush!, force-run!, dispose! — are serialized by
+   engine-lock, so a second reader waits instead of observing a :busy
+   reaction mid-run. Dependency writes and enqueue hooks stay lock-free; a
+   reaction body must not block waiting on another thread that reads a
+   reaction (engine-lock is held across the body).
+
    Examined against reagent.ratom (2.0.1) and rum's derived-atom/cursor
    (battle-tested references, ~/src/cvstree/). Adopted from them: sticky
    caught errors (a failed body's exception is rethrown by derefs without
@@ -83,8 +91,9 @@
   nil)
 
 (def ^:dynamic *reaction-frame*
-  "The running reaction's capture frame ({:pending (atom #{}) :self ref}),
-   bound around reaction bodies below. nil outside one."
+  "The running reaction's capture frame ({:pending (atom []) :self ref}) —
+   pending is a vector of [ref value] pairs in first-read order — bound around
+   reaction bodies below. nil outside one."
   nil)
 
 (defn in-reaction?
@@ -92,6 +101,13 @@
    tracked dependencies of that reaction)."
   []
   (some? *reaction-frame*))
+
+(defn- report-error!
+  "Log a handled error from a watch/callback edge without disturbing the
+   writer or sibling callbacks."
+  [label e]
+  (binding [*out* *err*]
+    (println (str "kmet.reakt.core " label " error:") (ex-message e))))
 
 ;; ═══════════════════════════════════════════════════════════════════════════
 ;; Universal watching — plain atoms take the core path, library refs the
@@ -139,17 +155,30 @@
 
 (defn record-dep!
   "Record REF — with the VALUE the body read — in the active reaction's
-   pending-dependency map, if a reaction is running. Called from
+   pending-dependency capture, if a reaction is running. Called from
    tracked-deref; reactions and cursors additionally record themselves from
-   their own deref implementations. The value is what the post-run
-   staleness check (run-sync!) compares against REF's current value: a dep
-   written between this read and the watch registration would otherwise be
-   lost — add-watch never replays, and nothing was watching yet (kmet
-   mutates app state from futures, timers and agent events)."
+   their own deref implementations. Entries are a vector of [ref value] pairs
+   in first-read order, matched by identity, so diffing never hashes a
+   reify'd ref and the unchanged-deps fast path sees deref order. The value
+   is what the post-run staleness check (run-sync!) compares against REF's
+   current value: a dep written between this read and the watch registration
+   would otherwise be lost — add-watch never replays, and nothing was
+   watching yet (kmet mutates app state from futures, timers and agent
+   events)."
   [ref value]
   (when-some [{:keys [pending self]} *reaction-frame*]
     (when-not (identical? self ref)
-      (swap! pending assoc ref value)))
+      (swap! pending
+             (fn [deps]
+               (let [i (loop [i 0]
+                         (if (>= i (count deps))
+                           -1
+                           (if (identical? (first (nth deps i)) ref)
+                             i
+                             (recur (inc i)))))]
+                 (if (neg? i)
+                   (conj deps [ref value])
+                   (assoc deps i [ref value])))))))
   nil)
 
 (defn tracked-deref
@@ -220,6 +249,13 @@
 
 (defonce ^:private flushing? (atom false))
 
+(defonce ^:private engine-lock
+  ;; Serializes reader/drainer entry points (flush!, reaction deref,
+  ;; force-run!, dispose!): a second reader waits instead of observing :busy
+  ;; mid-run or returning while another drain is in progress. Reentrant for
+  ;; nested reads on the same thread; dependency writes stay lock-free.
+  (Object.))
+
 (defonce ^:private enqueue-hooks (atom {}))
 
 (defn register-enqueue-hook!
@@ -249,8 +285,7 @@
     (try
       (f)
       (catch Throwable e
-        (binding [*out* *err*]
-          (println "kmet.reakt.core enqueue hook error:" (ex-message e))))))
+        (report-error! "enqueue hook" e))))
   nil)
 
 (defn- enqueue!
@@ -258,19 +293,43 @@
    between frames collapse into one run — and wake the host once per newly
    queued reaction. The waiting flag lives in R's cell (:queued?), set
    atomically with the dirty state and cleared when the reaction runs or a
-   flush skips it, so the dedup is O(1) instead of a scan of the queue."
+   flush skips it, so the dedup is O(1) instead of a scan of the queue.
+   Disposed reactions are ignored."
   [r]
   (let [c (-cell r)
         added? (volatile! false)]
     (swap! c (fn [m]
-               (if (:queued? m)
-                 (assoc m :state :dirty :caught nil)
-                 (do (vreset! added? true)
-                     (assoc m :state :dirty :caught nil :queued? true)))))
+               (cond
+                 (= :disposed (:state m)) m
+                 (:queued? m) (assoc m :state :dirty :caught nil)
+                 :else (do (vreset! added? true)
+                           (assoc m :state :dirty :caught nil :queued? true)))))
     (when @added?
       (swap! queue conj r)
       (notify-enqueued!)))
   nil)
+
+(defn- mark-dirty-for-callback!
+  "Atomically mark CELL :dirty and return true when it was neither :dirty
+   nor :disposed, so the caller should invoke the :auto-run? callback."
+  [cell]
+  (let [notify? (volatile! false)]
+    (swap! cell (fn [{:keys [state] :as m}]
+                  (if (or (= :disposed state) (= :dirty state))
+                    m
+                    (do (vreset! notify? true)
+                        (assoc m :state :dirty :caught nil)))))
+    @notify?))
+
+(defn- schedule-callback!
+  "Mark R dirty and invoke its :auto-run? callback when it was not already
+   dirty; callback failures are logged, never thrown into the caller."
+  [r cell auto-run?]
+  (when (mark-dirty-for-callback! cell)
+    (try
+      (auto-run? r)
+      (catch Throwable e
+        (report-error! "auto-run? callback" e)))))
 
 (defn- take-batch!
   "Atomically remove and return everything currently queued."
@@ -298,11 +357,15 @@
 (defn discard-queued!
   "Teardown-only: drop every queued reaction without running it, so a mode
    that stops mid-batch does not keep the queue (and the closures a queued
-   reaction reaches) alive. Never runs bodies; the next host starts from an
-   empty queue."
+   reaction reaches) alive. Clears each dropped reaction's :queued? flag so a
+   later dep change can enqueue it again. Never runs bodies; the next host
+   starts from an empty queue."
   []
-  (reset! queue [])
-  nil)
+  (locking engine-lock
+    (let [batch (take-batch!)]
+      (doseq [r batch]
+        (swap! (-cell r) dissoc :queued?))
+      nil)))
 
 (defn flush!
   "Drain the batch queue: bring every queued reaction current, repeating
@@ -317,43 +380,45 @@
    every read (reaction deref-fn), and the empty case is the common one —
    the swap machinery must not be its price. After a drain, a weak
    subscription sweep runs (kmet.reakt.weak) so headless
-   consumers that never start a TUI still reclaim collected subscribers."
+   consumers that never start a TUI still reclaim collected subscribers.
+   Serialized with other reader/drainer entry points through engine-lock."
   []
-  (when (and (pos? (count @queue))
-             (compare-and-set! flushing? false true))
-    (try
-      (loop [round 0]
-        (let [batch (take-batch!)]
-          (when (seq batch)
-            ;; Run every entry even if one throws: the batch was already
-            ;; dequeued, so bailing early would strand the rest dirty with
-            ;; nothing to re-enqueue them. Reagent's _queued-run skip-clean
-            ;; check lives here: entries whose state is already current
-            ;; (settled synchronously earlier in this drain) don't re-run.
-            (let [error (volatile! nil)]
-              (doseq [r batch]
-                (try
-                  ;; A settled entry still carries :queued?; clear it (the
-                  ;; run path clears its own) so a later change can re-enqueue.
-                  (let [c (-cell r)]
-                    (if (#{:idle :failed} (:state @c))
-                      (swap! c dissoc :queued?)
-                      (-force-run r)))
-                  (catch Throwable e
-                    (when-not @error
-                      (vreset! error e)))))
-              (when-some [e @error]
-                (throw e)))
-            (when (> round max-rounds)
-              (throw (ex-info "kmet.reakt.core: reaction queue did not settle (cyclic reactions?)"
-                              {:rounds round})))
-            (recur (inc round)))))
-      (finally
-        (reset! flushing? false)))
-    ;; Outside the flushing? guard (on-dead only unwatches, so no re-entry);
-    ;; keep the historical nil return.
-    (weak/sweep!)
-    nil))
+  (locking engine-lock
+    (when (and (pos? (count @queue))
+               (compare-and-set! flushing? false true))
+      (try
+        (loop [round 0]
+          (let [batch (take-batch!)]
+            (when (seq batch)
+              ;; Run every entry even if one throws: the batch was already
+              ;; dequeued, so bailing early would strand the rest dirty with
+              ;; nothing to re-enqueue them. Reagent's _queued-run skip-clean
+              ;; check lives here: entries whose state is already current
+              ;; (settled synchronously earlier in this drain) don't re-run.
+              (let [error (volatile! nil)]
+                (doseq [r batch]
+                  (try
+                    ;; A settled entry still carries :queued?; clear it (the
+                    ;; run path clears its own) so a later change can re-enqueue.
+                    (let [c (-cell r)]
+                      (if (#{:idle :failed} (:state @c))
+                        (swap! c dissoc :queued?)
+                        (-force-run r)))
+                    (catch Throwable e
+                      (when-not @error
+                        (vreset! error e)))))
+                (when-some [e @error]
+                  (throw e)))
+              (when (> round max-rounds)
+                (throw (ex-info "kmet.reakt.core: reaction queue did not settle (cyclic reactions?)"
+                                {:rounds round})))
+              (recur (inc round)))))
+        (finally
+          (reset! flushing? false)))
+      ;; Outside the flushing? guard (on-dead only unwatches, so no re-entry);
+      ;; keep the historical nil return.
+      (weak/sweep!)
+      nil)))
 
 ;; ═══════════════════════════════════════════════════════════════════════════
 ;; Reaction
@@ -369,15 +434,16 @@
 ;; Identity plumbing
 ;; ═══════════════════════════════════════════════════════════════════════════
 
-;; Babashka seals hashCode/equals on SCI-generated classes: `=` over our
-;; reify'd reactions is UNRELIABLE (false negatives even against the object
-;; itself via certain dispatch paths). Two consequences, handled here:
-;; — reactions must never sit in hash-based collections: :watching is a
-;;   VECTOR scanned with identical?, the batch queue likewise;
+;; Identity plumbing:
+;; — our reify'd reactions/cursors are identity objects: two are never `=`,
+;;   and structural equality dispatch is unreliable across hosts. Dep-set
+;;   scans and the batch queue therefore use VECTOR + identical?, and a
+;;   reaction's pending capture is a VECTOR of [ref value] pairs in
+;;   first-read (deref) order.
 ;; — watch KEYS installed on plain atoms go through a record wrapper
 ;;   (structural hash/equals on a unique uid): an atom's internal watch map
-;;   upgrades array-map→hash-map past 8 watchers, and hashing a raw reify
-;;   would detonate right at transcript scale (per-message subscriptions).
+;;   upgrades array-map→hash-map past 8 watchers, so the wrapper gives every
+;;   subscription a stable portable key (per-message subscriptions).
 (defrecord RxKey [uid])
 
 (defn- identical-member?
@@ -390,7 +456,7 @@
    the unchanged-dependency fast path. A re-run that read the same refs in
    the same order pays one linear scan instead of the diff's O(n·m)
    membership scans and can skip the watch-set write entirely; the order is
-   the deref order, which is stable while the body's read path is."
+   the first-read (deref) order, stable while the body's read path is."
   [a b]
   (let [n (count a)]
     (and (= n (count b))
@@ -400,11 +466,35 @@
              (and (identical? (nth a i) (nth b i))
                   (recur (inc i))))))))
 
+(defn- extend-watching
+  "EXISTING plus any ref in NEW not already present, preserving order."
+  [existing new]
+  (vec (concat existing
+               (remove #(identical-member? existing %) new))))
+
 (defn changed?
   "Reagent-style change gate: identical? fast path, structural = otherwise.
    Public because tests and engine extensions need the same gate."
   [a b]
   (not (or (identical? a b) (= a b))))
+
+(defn- dep-changed?
+  "True when DEP's current value differs from CAPTURED (the post-run
+   staleness check; a deref failure counts as changed)."
+  [dep captured]
+  (try
+    (changed? captured (deref dep))
+    (catch Throwable _ true)))
+
+(defn- pending-changed?
+  "True when DEP's current value differs from the value recorded for it in
+   the PENDING capture vector (missing entry counts as changed)."
+  [pending dep]
+  (if-let [entry (some (fn [entry]
+                         (when (identical? (first entry) dep) entry))
+                       pending)]
+    (dep-changed? dep (second entry))
+    true))
 
 (defn make-reaction
   "Wrap F in a reaction: running it captures every tracked deref as a
@@ -478,15 +568,12 @@
                (let [c (-cell r)
                      {:keys [state auto-run?]} @c]
                  (when (and (changed? old new)
-                            (not= :dirty state)
                             (not= :disposed state))
                    (if (fn? auto-run?)
-                     (do (swap! c assoc :state :dirty :caught nil)
-                         (auto-run? r))
+                     (schedule-callback! r c auto-run?)
                      (enqueue! r)))))
              (catch Throwable e
-               (binding [*out* *err*]
-                 (println "kmet.reakt.core dep-handler error:" (.getMessage e))))))
+               (report-error! "dep-handler" e))))
          update-watching!
          (fn [collected]
            ;; Set-diff (Reagent's _update-watching), identity-flavored:
@@ -544,28 +631,47 @@
                          ;; the pass can then only mean a dep was written while
                          ;; the body executed (mid-run invalidation), never the
                          ;; stale flag this run was started for.
-                         pending (atom {})
+                         pending (atom [])
                          result (try
                                   (binding [*reaction-frame* {:pending pending :self @self}]
                                     ((:f snap)))
                                   (catch Throwable e
-                                    ;; Body threw: sticky failure (Reagent's
-                                    ;; caught) — derefs rethrow it without
-                                    ;; re-executing the body; an explicit
-                                    ;; force-run! retries; the next dep change
-                                    ;; clears it. The waiting flag clears here
-                                    ;; too: the throw skipped the final cell
-                                    ;; write, so a stranded :queued? true would
-                                    ;; suppress the next change's enqueue.
-                                    (swap! cell assoc :state :failed :caught e
-                                           :queued? false)
+                                    ;; Body threw: sticky failure unless the
+                                    ;; dep set changed while the body ran (or a
+                                    ;; newly read dep was written before its
+                                    ;; watch was installed) — then keep R :dirty
+                                    ;; and enqueue it so the invalidation is not
+                                    ;; lost. Keep existing watches and add the
+                                    ;; deps read before the throw so a first-run
+                                    ;; failure can still recover. The waiting
+                                    ;; flag clears on failure: the throw skipped
+                                    ;; the final cell write, so a stranded
+                                    ;; :queued? true would suppress the next
+                                    ;; change's enqueue.
+                                    (let [added (when-not (= :disposed (:state @cell))
+                                                  (let [existing (or (:watching (weak/payload rx-key))
+                                                                     (:watching @cell))]
+                                                    (update-watching!
+                                                     (extend-watching existing (mapv first @pending)))))
+                                          stale? (or (= :dirty (:state @cell))
+                                                     (some #(pending-changed? @pending %) added))
+                                          [_ new] (swap-vals!
+                                                   cell
+                                                   (fn [m]
+                                                     (cond
+                                                       (= :disposed (:state m)) m
+                                                       stale? (assoc m :state :dirty :caught nil)
+                                                       :else (assoc m :state :failed :caught e
+                                                                    :queued? false))))]
+                                      (when (= :dirty (:state new))
+                                        (enqueue! @self)))
                                     (throw e)))
                          collected @pending]
                      ;; Disposed while the body ran: keep it dead — no watch
                      ;; re-registration, no value write, nothing observable.
                      (if (= :disposed (:state @cell))
                        nil
-                       (let [added (update-watching! (keys collected))]
+                       (let [added (update-watching! (mapv first collected))]
                          (swap! cell assoc :value result :caught nil
                                 :queued? false
                                 ;; A dep written while the body ran left :dirty
@@ -580,17 +686,14 @@
                                          ;; (the same discipline track-render's
                                          ;; cache hit-check uses; kmet mutates
                                          ;; app state from futures/timers).
-                                         (some (fn [dep]
-                                                 (try (changed? (get collected dep) (deref dep))
-                                                      (catch Throwable _ true)))
-                                               added) :dirty
+                                         (some #(pending-changed? collected %) added) :dirty
                                          ;; Batched fallback: nothing tracked was
                                          ;; read beyond the framework's own seeded
                                          ;; deps, so this cached value could never
                                          ;; be invalidated — re-run on next deref
                                          ;; instead of caching stale output.
                                          (and rerun-without-deps?
-                                              (empty? (remove exempt? (keys collected)))) :unrun
+                                              (empty? (remove exempt? (map first collected)))) :unrun
                                          :else :idle))
                          (when (changed? result value)
                            ;; Watcher isolation: a throwing watcher must
@@ -600,9 +703,7 @@
                              (try
                                (fl key @self value result)
                                (catch Throwable e
-                                 (binding [*out* *err*]
-                                   (println "kmet.reakt.core watcher error:"
-                                            (.getMessage e)))))))
+                                 (report-error! "watcher" e)))))
                          (if (= :dirty (:state @cell))
                            (recur (inc guard))
                            result)))))))))
@@ -643,7 +744,10 @@
                            :else (run-sync!)))))))
          r (reify
              RXRef
-             (-add-watch [_ key fl] (swap! cell assoc-in [:watches key] fl) _)
+             (-add-watch [_ key fl]
+               (locking engine-lock
+                 (swap! cell assoc-in [:watches key] fl))
+               _)
              (-remove-watch [_ key]
                ;; Reagent's GC hygiene: when a MANUAL reaction's last watcher
                ;; leaves, it disposes itself — its dep watches would otherwise
@@ -652,50 +756,66 @@
                ;; dispose is TERMINAL — a dead reaction never resurrects on
                ;; deref — so anything driven by derefs or the auto-run
                ;; callback must not self-dispose here.)
-               (let [was (:watches @cell)]
-                 (swap! cell update :watches dissoc key)
-                 (when (and (seq was)
-                            (empty? (:watches @cell))
-                            (false? auto-run?))
-                   (-dispose @self)))
+               (locking engine-lock
+                 (let [was (:watches @cell)]
+                   (swap! cell update :watches dissoc key)
+                   (when (and (seq was)
+                              (empty? (:watches @cell))
+                              (false? auto-run?))
+                     (-dispose @self))))
                _)
              (-cell [_] cell)
              (-dispose [_]
                ;; Deterministic unsubscribe: the registry payload holds the
                ;; dep set (the cell mirror is the fallback when the entry is
                ;; already gone). unregister! removes the entry and returns
-               ;; the payload; on-dead does not run on this path.
-               (let [payload (weak/unregister! rx-key)]
-                 (doseq [dep (or (:watching payload) (:watching @cell))]
-                   (unwatch-ref dep watch-key)))
-               ;; Purge from the batch queue too: a disposed reaction must be
-               ;; fully inert immediately, not skipped-later (watch-fire order
-               ;; relative to dispose is arbitrary — without the purge its own
-               ;; dep-handler can enqueue it after it died).
-               (swap! queue (fn [q]
-                              (filterv (fn [x] (not (identical? x @self))) q)))
-               (swap! cell assoc :state :disposed :watching #{}
-                      :watches {} :value nil :caught nil :queued? false)
-               ;; Disposers fire last, once the reaction is fully inert;
-               ;; each receives the reaction (Reagent contract).
-               (doseq [f (:on-dispose @cell)]
-                 (f @self))
+               ;; the payload; on-dead does not run on this path. The cell
+               ;; transition is atomic so a second dispose (or a racing
+               ;; enqueue) can neither resurrect nor re-fire disposers.
+               (let [[old _] (swap-vals!
+                              cell
+                              (fn [m]
+                                (if (= :disposed (:state m))
+                                  m
+                                  (assoc m :state :disposed :watching []
+                                         :watches {} :value nil :caught nil
+                                         :queued? false :on-dispose []))))]
+                 (when-not (= :disposed (:state old))
+                   (let [payload (weak/unregister! rx-key)]
+                     (doseq [dep (or (:watching payload) (:watching old))]
+                       (unwatch-ref dep watch-key)))
+                   ;; Purge from the batch queue too: a disposed reaction must be
+                   ;; fully inert immediately, not skipped-later (watch-fire order
+                   ;; relative to dispose is arbitrary — without the purge its own
+                   ;; dep-handler can enqueue it after it died).
+                   (swap! queue (fn [q]
+                                  (filterv (fn [x] (not (identical? x @self))) q)))
+                   ;; Disposers fire last, once the reaction is fully inert;
+                   ;; each receives the reaction (Reagent contract). Isolate
+                   ;; one throwing disposer from the rest.
+                   (doseq [f (:on-dispose old)]
+                     (try
+                       (f @self)
+                       (catch Throwable t
+                         (report-error! "on-dispose" t))))))
                nil)
              (-force-run [_]
                ;; Explicit recompute: retries through sticky failures, always
                ;; runs unless disposed. The queue's clean-skip lives in
                ;; flush!, not here.
-               (let [{:keys [state]} @cell]
-                 (when-not (= :disposed state)
-                   (run-sync!))))
+               (locking engine-lock
+                 (let [{:keys [state]} @cell]
+                   (when-not (= :disposed state)
+                     (run-sync!)))))
              clojure.lang.IDeref
              (deref [_]
                ;; Produce the value under our own frame, then record R as a
                ;; dependency of the ENCLOSING reaction, if one is running
                ;; (see the RXRef docstring).
-               (let [v (deref-fn)]
-                 (record-dep! @self v)
-                 v)))]
+               (locking engine-lock
+                 (let [v (deref-fn)]
+                   (record-dep! @self v)
+                   v))))]
      (reset! self r)
      ;; Register LAST: the dep watches resolve the reaction through this
      ;; entry, so none may be installed before it exists — and the payload
@@ -714,23 +834,26 @@
    current synchronously — Reagent's run. Retries through sticky failures;
    manual tracks always recompute here (deref is the cached path)."
   [r]
-  (flush!)
-  (-force-run r))
+  (locking engine-lock
+    (flush!)
+    (-force-run r)))
 
 (defn invalidate!
-  "Force R's next deref to re-run its body even though no dependency changed
-   (normal caching hands back the value while every dep is unchanged).
-   For inputs that shape output without being tracked deps — ComponentFn
-   calls this when the render-pass width changes, because width is a
-   dynamic var, not an atom. Marks R :dirty, so the next deref (or a flush,
-   should one land in between) brings it current. Disposed refs are ignored."
+  "Force R to re-run its body even though no dependency changed (normal
+   caching hands back the value while every dep is unchanged). For inputs
+   that shape output without being tracked deps — ComponentFn calls this when
+   the render-pass width changes, because width is a dynamic var, not an
+   atom. Queue-scheduled reactions are enqueued as :dirty; callback-scheduled
+   ones call their :auto-run? callback once when not already dirty. Either
+   way the next deref (or flush! for queued reactions) brings R current.
+   Disposed refs are ignored."
   [r]
   (when (reaction? r)
-    (swap! (-cell r)
-           (fn [{:keys [state] :as c}]
-             (if (= :disposed state)
-               c
-               (assoc c :state :dirty :caught nil)))))
+    (let [c (-cell r)
+          {:keys [auto-run?]} @c]
+      (if (fn? auto-run?)
+        (schedule-callback! r c auto-run?)
+        (enqueue! r))))
   nil)
 
 (defn dispose!
@@ -738,7 +861,8 @@
    Later derefs return nil. Idempotent."
   [r]
   (when (reaction? r)
-    (-dispose r))
+    (locking engine-lock
+      (-dispose r)))
   nil)
 
 ;; ═══════════════════════════════════════════════════════════════════════════

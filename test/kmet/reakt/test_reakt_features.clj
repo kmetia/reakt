@@ -1,7 +1,9 @@
 (ns kmet.reakt.test-reakt-features
   "Additional behavior-oriented tests for kmet.reakt.core."
-  (:require [clojure.test :as t :refer [deftest is testing]]
-            [kmet.reakt.core :as r]))
+  (:require [clojure.string :as str]
+            [clojure.test :as t :refer [deftest is testing]]
+            [kmet.reakt.core :as r]
+            [kmet.reakt.test-utils :as test-utils]))
 
 (deftest test-in-reaction-predicate
   (let [a (atom 1)
@@ -109,6 +111,80 @@
     (is (= 1 @fired))
     (r/dispose! rx)))
 
+(deftest test-dispose-runs-disposers-once
+  (let [a (atom 1)
+        calls (atom 0)
+        rx (r/make-reaction (fn [] (r/tracked-deref a)))]
+    @rx
+    (r/add-on-dispose! rx (fn [_] (swap! calls inc)))
+    (r/dispose! rx)
+    (r/dispose! rx)
+    (is (= 1 @calls) "repeated dispose fires on-dispose once")
+    (is (nil? @rx))))
+
+(deftest test-first-run-failure-recovers-on-dep-change
+  (let [a (atom 0)
+        fail? (atom true)
+        runs (atom 0)
+        rx (r/make-reaction
+            (fn []
+              (swap! runs inc)
+              (let [v (r/tracked-deref a)]
+                (when @fail? (throw (ex-info "boom" {})))
+                v)))]
+    (try
+      (is (thrown? Exception @rx))
+      (is (= 1 @runs))
+      (reset! fail? false)
+      (swap! a inc)
+      (is (pos? (r/queued-count))
+          "a dep change re-enqueues a reaction that failed on its first run")
+      (r/flush!)
+      (is (= 1 @rx))
+      (is (= 2 @runs))
+      (finally
+        (r/dispose! rx)))))
+
+(deftest test-invalidate-enqueues-and-flushes
+  (let [a (atom 1)
+        runs (atom 0)
+        wakes (atom 0)
+        rx (r/make-reaction (fn [] (swap! runs inc) (r/tracked-deref a)))]
+    (try
+      (is (= 1 @rx))
+      (is (= 1 @runs))
+      (r/register-enqueue-hook! ::invalidate-wake #(swap! wakes inc))
+      (r/invalidate! rx)
+      (is (= 1 @wakes) "invalidate! wakes the host through the enqueue hook")
+      (is (= :dirty (:state (r/reaction-state rx))))
+      (r/flush!)
+      (is (= 2 @runs) "flush! brings the invalidated reaction current")
+      (is (= :idle (:state (r/reaction-state rx))))
+      (finally
+        (r/unregister-enqueue-hook! ::invalidate-wake)
+        (r/dispose! rx)))))
+
+(deftest test-discard-queued-re-enqueues-later
+  (let [a (atom 0)
+        wakes (atom 0)
+        rx (r/derive [a] identity)]
+    (try
+      (is (= 0 @rx))
+      (r/register-enqueue-hook! ::discard-wake #(swap! wakes inc))
+      (swap! a inc)
+      (is (pos? (r/queued-count)))
+      (is (= 1 @wakes))
+      (r/discard-queued!)
+      (is (zero? (r/queued-count)))
+      (swap! a inc)
+      (is (= 1 (r/queued-count)) "a later dep change enqueues after discard")
+      (is (= 2 @wakes) "the next host wake hook fires")
+      (r/flush!)
+      (is (= 2 @rx))
+      (finally
+        (r/unregister-enqueue-hook! ::discard-wake)
+        (r/dispose! rx)))))
+
 (deftest test-unwatch-ref
   (let [a (atom 1)
         rx (r/make-reaction (fn [] (r/tracked-deref a)))
@@ -123,3 +199,55 @@
     (is (zero? @first))
     (is (= 1 @second))
     (r/dispose! rx)))
+
+(deftest test-invalidate-callback-scheduled
+  (let [a (atom 1)
+        calls (atom [])
+        rx (r/make-reaction (fn [] (r/tracked-deref a))
+                            {:auto-run? (fn [react] (swap! calls conj react))})]
+    (try
+      (is (= 1 @rx))
+      (r/invalidate! rx)
+      (is (= [rx] @calls) "invalidate! runs the callback once")
+      (is (zero? (r/queued-count)) "callback scheduling bypasses the batch queue")
+      (r/invalidate! rx)
+      (is (= [rx] @calls) "already dirty, no second callback")
+      (is (= 1 @rx))
+      (is (= [rx] @calls))
+      (finally
+        (r/dispose! rx)))))
+
+(deftest test-failed-run-mid-run-write-is-not-lost
+  (let [a (atom 0)
+        fail? (atom true)
+        runs (atom 0)
+        rx (r/make-reaction
+            (fn []
+              (swap! runs inc)
+              (let [v (r/tracked-deref a)]
+                (when (zero? v)
+                  (reset! a 1))
+                (when @fail? (throw (ex-info "boom" {})))
+                v)))]
+    (try
+      (is (thrown? Exception @rx))
+      (is (= 1 @runs))
+      (reset! fail? false)
+      (is (= 1 @rx) "the mid-run write is not lost when the body throws")
+      (is (= 2 @runs))
+      (finally
+        (r/dispose! rx)))))
+
+(deftest test-disposer-error-isolation
+  (let [a (atom 1)
+        order (atom [])
+        rx (r/make-reaction (fn [] (r/tracked-deref a)))]
+    @rx
+    (r/add-on-dispose! rx (fn [_]
+                            (swap! order conj :first)
+                            (throw (ex-info "boom" {}))))
+    (r/add-on-dispose! rx (fn [_] (swap! order conj :second)))
+    (let [[_ err] (test-utils/captured-err #(r/dispose! rx))]
+      (is (= [:first :second] @order))
+      (is (str/includes? err "on-dispose error")))
+    (is (nil? @rx))))

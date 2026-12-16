@@ -1,3 +1,6 @@
 {:paths ["src"]
  :aliases
- {:test {:extra-paths ["test"]}}}
+ {:test {:extra-paths ["test"]
+         :main-opts ["-m" "kmet.reakt.test-runner"]}
+  :test-slow {:extra-paths ["test"]
+              :main-opts ["-m" "kmet.reakt.test-runner" "slow"]}}}

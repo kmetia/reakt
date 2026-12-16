@@ -1,11 +1,12 @@
 {:paths ["src" "test"]
  :tasks
- {test {:doc "Run the reakt suite"
-        :task (let [run-tests (requiring-resolve 'clojure.test/run-tests)
-                    nss '[kmet.reakt.test-reakt
-                          kmet.reakt.test-reakt-features
-                          kmet.reakt.test-weak]]
-                (doseq [ns-sym nss] (require ns-sym))
-                (let [{:keys [fail error]} (apply run-tests nss)]
-                  (when (pos? (+ fail error))
-                    (System/exit 1))))}}}
+ {test {:doc "Run the fast reakt suite (excludes ^:slow GC tests)"
+        :task (let [{:keys [fail error]}
+                    ((requiring-resolve 'kmet.reakt.test-runner/run) :fast)]
+                (when (pos? (+ fail error))
+                  (System/exit 1)))}
+  test-slow {:doc "Run the slow GC reakt tests only"
+             :task (let [{:keys [fail error]}
+                         ((requiring-resolve 'kmet.reakt.test-runner/run) :slow)]
+                     (when (pos? (+ fail error))
+                       (System/exit 1)))}}}

@@ -5,10 +5,12 @@ batching, and weak subscriptions over plain atoms.
 
 ## Tests
 
-    bb test
+    bb test         # fast suite (excludes ^:slow GC tests)
+    bb test-slow    # slow GC tests only
     jolt test
 
-The JVM suite uses `clojure -M:test`.
+The JVM suite runs with `clojure -M:test` (fast) or `clojure -M:test-slow`
+(slow GC tests only); `bb test` / `bb test-slow` mirror both.
 
 ## License
 

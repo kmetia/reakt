@@ -94,7 +94,13 @@
    corrupt."
   [key subject payload on-dead]
   (sweep!)
-  (swap! registry register-entry key subject payload on-dead)
+  (let [[old _] (swap-vals! registry register-entry key subject payload on-dead)
+        prev (get old key)]
+    ;; A subject can clear after sweep!'s queue poll but before this swap;
+    ;; register-entry overwrites that dead entry, so run its on-dead here
+    ;; rather than leaking the dep watches it still owns.
+    (when (and prev (nil? (live-subject prev)))
+      (run-on-dead! [[key prev]])))
   nil)
 
 (defn subject

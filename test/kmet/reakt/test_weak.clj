@@ -13,8 +13,17 @@
 (defn- fresh-key []
   (keyword (gensym "weak-test")))
 
+(defn- noop-on-dead
+  [_ _]
+  nil)
+
 (defn- ref-of [key]
   (:ref (get @(deref #'weak/registry) key)))
+
+(defn- collect-without-enqueue!
+  "Make KEY's subject look collected without queueing its reference yet."
+  [key]
+  (.clear (ref-of key)))
 
 (defn- collect!
   "Make KEY's subject look collected: clear the entry's weak reference and
@@ -29,7 +38,7 @@
     (let [k (fresh-key)
           s (Object.)
           p {:atoms #{:a :b}}]
-      (weak/register! k s p identity)
+      (weak/register! k s p noop-on-dead)
       (is (identical? s (weak/subject k)))
       (is (= p (weak/payload k)))
       (is (nil? (weak/subject (fresh-key))) "unknown keys have no subject")
@@ -57,7 +66,7 @@
       (weak/register! k s1 {:n 1} (fn [kk p] (swap! dead conj [kk p])))
       (collect! k)
       (let [s2 (Object.)]
-        (weak/register! k s2 {:n 2} identity)
+        (weak/register! k s2 {:n 2} noop-on-dead)
         (is (identical? s2 (weak/subject k)))
         (is (= {:n 2} (weak/payload k)))
         (is (= [[k {:n 1}]] @dead)
@@ -69,8 +78,8 @@
     (let [k (fresh-key)
           s1 (Object.)
           s2 (Object.)]
-      (weak/register! k s1 {:n 1} identity)
-      (let [e (try (weak/register! k s2 {:n 2} identity)
+      (weak/register! k s1 {:n 1} noop-on-dead)
+      (let [e (try (weak/register! k s2 {:n 2} noop-on-dead)
                    nil
                    (catch Exception ex ex))]
         (is (some? e) "register! throws")
@@ -110,7 +119,7 @@
           s2 (Object.)
           dead (atom [])]
       (weak/register! k1 (Object.) {:n 1} (fn [kk p] (swap! dead conj [kk p])))
-      (weak/register! k2 s2 {:n 2} identity)
+      (weak/register! k2 s2 {:n 2} noop-on-dead)
       (collect! k1)
       (is (pos? (weak/sweep!)) "the sweep claimed at least the dead entry")
       (is (= [[k1 {:n 1}]] @dead) "on-dead got the key and its payload")
@@ -151,8 +160,8 @@
             the payload (track! components vs reactions)"
     (let [ka (fresh-key)
           kb (fresh-key)]
-      (weak/register! ka (Object.) {:t/kind :a} identity)
-      (weak/register! kb (Object.) {:t/kind :b} identity)
+      (weak/register! ka (Object.) {:t/kind :a} noop-on-dead)
+      (weak/register! kb (Object.) {:t/kind :b} noop-on-dead)
       (is (= 1 (weak/live-count (fn [p] (= :a (:t/kind p))))))
       (is (= 1 (weak/live-count (fn [p] (= :b (:t/kind p))))))
       (is (zero? (weak/live-count (fn [_] false))) "a rejecting pred counts none")
@@ -162,3 +171,18 @@
       (weak/unregister! kb)
       (is (zero? (weak/live-count (fn [p] (= :b (:t/kind p)))))
           "an unregistered entry is not counted"))))
+
+(deftest register-overwriting-a-cleared-unswept-entry-runs-on-dead
+  (testing "a subject that cleared but has not reached the queue yet still
+            runs its on-dead when the same key is re-registered"
+    (let [k (fresh-key)
+          s1 (Object.)
+          dead (atom [])
+          s2 (Object.)]
+      (weak/register! k s1 {:n 1} (fn [kk p] (swap! dead conj [kk p])))
+      (collect-without-enqueue! k)
+      (weak/register! k s2 {:n 2} noop-on-dead)
+      (is (= [[k {:n 1}]] @dead)
+          "the overwritten dead entry's on-dead ran once")
+      (is (identical? s2 (weak/subject k)))
+      (is (= {:n 2} (weak/payload k))))))
