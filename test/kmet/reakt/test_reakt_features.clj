@@ -122,6 +122,17 @@
     (is (= 1 @calls) "repeated dispose fires on-dispose once")
     (is (nil? @rx))))
 
+(deftest test-dispose-releases-body-and-callback
+  (let [a (atom 1)
+        rx (r/make-reaction (fn [] (r/tracked-deref a))
+                            {:auto-run? (fn [_] nil)})]
+    @rx
+    (is (some? (:f @(r/-cell rx))))
+    (is (some? (:auto-run? @(r/-cell rx))))
+    (r/dispose! rx)
+    (is (nil? (:f @(r/-cell rx))) "body closure released")
+    (is (nil? (:auto-run? @(r/-cell rx))) "callback released")))
+
 (deftest test-first-run-failure-recovers-on-dep-change
   (let [a (atom 0)
         fail? (atom true)

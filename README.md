@@ -53,7 +53,10 @@ track, or a callback fn), `:rerun-without-deps?`, `:implicit-deps`, and
   re-running; `force-run!` retries, and a dependency change clears the error.
 - Failures and disposal are not value changes: dependents of a failed or
   disposed ref are not auto-invalidated. Retry with `force-run!` or a dep
-  change; owners dispose the refs they create.
+  change; owners dispose the refs they create. `dispose!` clears the
+  reaction's watches, dependencies, value, disposers, body closure and
+  `:auto-run?` callback, so a still-referenced disposed ref retains none of
+  the state its body closed over.
 - Manual tracks (`:auto-run? false`) cache between runs and dispose themselves
   when their last watcher is removed.
 - `writable-cursor` writes are `=`-gated and return the written value, or

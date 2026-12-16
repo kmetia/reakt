@@ -825,7 +825,8 @@
                                   m
                                   (assoc m :state :disposed :watching []
                                          :watches {} :value nil :caught nil
-                                         :queued? false :on-dispose []))))]
+                                         :queued? false :on-dispose []
+                                         :f nil :auto-run? nil))))]
                  (when-not (= :disposed (:state old))
                    (let [payload (weak/unregister! rx-key)]
                      (doseq [dep (or (:watching payload) (:watching old))]
